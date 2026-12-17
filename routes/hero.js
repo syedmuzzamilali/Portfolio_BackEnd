@@ -100,6 +100,7 @@ router.post('/', auth, adminOnly, [
     let hero = await Hero.findOne();
     if (hero) {
       // Update existing
+      if (hero.isActive === undefined) hero.isActive = true;
       hero.name = name;
       hero.tagline = tagline;
       hero.role = role;
@@ -112,6 +113,7 @@ router.post('/', auth, adminOnly, [
         name,
         tagline,
         role,
+        isActive: true,
         backgroundImage: backgroundImage || '',
         resumeUrl: resumeUrl || '',
         ctaButtons: sanitizedCtas || []

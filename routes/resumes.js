@@ -35,18 +35,26 @@ const upload = multer({
 
 const router = express.Router();
 
+// Administrators need to manage both published and inactive resumes.
+router.get('/admin/all', auth, adminOnly, async (req, res) => {
+  try {
+    const resumes = await Resume.find({}).sort({ isDefault: -1, createdAt: -1 })
+      .populate({ path: 'uploadedBy', select: 'username email', strictPopulate: false });
+    res.json({ resumes });
+  } catch (error) {
+    console.error('Get admin resumes error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
 // Get all resumes (public)
 router.get('/', async (req, res) => {
   try {
-    const { type, isActive, isDefault } = req.query;
-    const query = {};
+    const { type, isDefault } = req.query;
+    const query = { isActive: true };
 
     if (type && type !== 'all') {
       query.type = type;
-    }
-
-    if (isActive !== undefined) {
-      query.isActive = isActive === 'true';
     }
 
     if (isDefault !== undefined) {

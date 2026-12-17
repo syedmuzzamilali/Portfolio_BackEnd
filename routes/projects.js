@@ -101,12 +101,25 @@ router.get('/', async (req, res) => {
   }
 });
 
+// Administrators may inspect inactive projects.
+router.get('/admin/:id', auth, adminOnly, async (req, res) => {
+  try {
+    const project = await Project.findById(req.params.id)
+      .populate('skills', 'name category proficiency level isActive');
+    if (!project) return res.status(404).json({ message: 'Project not found' });
+    res.json({ project });
+  } catch (error) {
+    console.error('Get admin project error:', error);
+    res.status(500).json({ message: 'Server error' });
+  }
+});
+
 // Get single project by ID (public)
 router.get('/:id', async (req, res) => {
   try {
     const project = await Project.findById(req.params.id)
       .populate('skills', 'name category proficiency level isActive');
-    if (!project) {
+    if (!project || !project.isActive) {
       return res.status(404).json({ message: 'Project not found' });
     }
     res.json({ project });
@@ -130,7 +143,8 @@ router.post('/', auth, adminOnly, [
     const {
       title, description, longDescription, technologies, liveUrl, githubUrl, 
       featured, category, subcategories, tags, images, screenshots, order,
-      completedAt, completedAtInstitution, academicScale, linkedInstitutes
+      completedAt, completedAtInstitution, academicScale, linkedInstitutes,
+      githubUrls, liveUrls, featuredTechnologies
     } = req.body;
 
     const project = new Project({
@@ -140,6 +154,9 @@ router.post('/', auth, adminOnly, [
       technologies: technologies || [],
       liveUrl: liveUrl || '',
       githubUrl: githubUrl || '',
+      githubUrls: githubUrls || [],
+      liveUrls: liveUrls || [],
+      featuredTechnologies: featuredTechnologies || [],
       featured: featured || false,
       category: normalizeCategory(category),
       subcategories: normalizeSubcategories(subcategories),
@@ -188,7 +205,8 @@ router.put('/:id', auth, adminOnly, [
     const {
       title, description, longDescription, technologies, liveUrl, githubUrl, 
       featured, category, subcategories, tags, images, screenshots, order,
-      isActive, completedAt, completedAtInstitution, academicScale, linkedInstitutes
+      isActive, completedAt, completedAtInstitution, academicScale, linkedInstitutes,
+      githubUrls, liveUrls, featuredTechnologies
     } = req.body;
 
     // Track old technologies for skill management
@@ -200,6 +218,9 @@ router.put('/:id', auth, adminOnly, [
     if (technologies !== undefined) project.technologies = technologies;
     if (liveUrl !== undefined) project.liveUrl = liveUrl;
     if (githubUrl !== undefined) project.githubUrl = githubUrl;
+    if (githubUrls !== undefined) project.githubUrls = githubUrls;
+    if (liveUrls !== undefined) project.liveUrls = liveUrls;
+    if (featuredTechnologies !== undefined) project.featuredTechnologies = featuredTechnologies;
     if (featured !== undefined) project.featured = featured;
     if (category !== undefined) project.category = normalizeCategory(category);
     if (subcategories !== undefined) project.subcategories = normalizeSubcategories(subcategories);

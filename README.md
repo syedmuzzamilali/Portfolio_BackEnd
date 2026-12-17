@@ -16,7 +16,7 @@ Production-ready backend API for personal portfolio website built with Node.js, 
 ## Quick Start
 
 ### Prerequisites
-- Node.js (v16+)
+- Node.js 20.19+, 22.12+, or 24+ (see `package.json` for supported versions)
 - MongoDB (local or Atlas)
 - Cloudinary account (for image uploads)
 
@@ -29,7 +29,7 @@ npm install
 
 2. Configure environment variables (see Environment Variables section)
 
-3. Seed admin user:
+3. Set `ADMIN_EMAIL`, `ADMIN_USERNAME` (optional), and a unique `ADMIN_PASSWORD` (at least 8 characters) in `.env`, then create or reset the admin user:
 ```bash
 npm run seed:admin
 ```
@@ -43,6 +43,8 @@ npm start
 npm run dev
 ```
 
+To check the backend and the frontend development proxy together, install dependencies in both repositories and run `npm run test:integration` from the backend directory. The check starts a temporary MongoDB instance, creates disposable test records, and disables email. On its first run, it downloads a MongoDB binary.
+
 ## Environment Variables
 
 Create a `.env` file in the root directory:
@@ -51,6 +53,11 @@ Create a `.env` file in the root directory:
 # Database
 MONGODB_ATLAS_URI=your_mongodb_connection_string
 MONGODB_URI=mongodb://localhost:27017/portfolio
+
+# Admin bootstrap / password reset
+ADMIN_EMAIL=your_admin_email@example.com
+ADMIN_USERNAME=admin
+ADMIN_PASSWORD=choose_a_unique_password
 
 # JWT
 JWT_SECRET=your_jwt_secret_key
@@ -73,6 +80,8 @@ NODE_ENV=production
 # Security (Optional)
 RATE_LIMIT_DISABLED=false
 ```
+
+Existing accounts created with the old plaintext password model must be reset with `npm run seed:admin` before they can sign in. The previous authentication accepted any password, so review existing accounts, rotate `JWT_SECRET` to invalidate existing tokens, and rotate exposed credentials before deploying. Public live screenshot generation is disabled; upload project screenshots instead.
 
 ## API Endpoints
 

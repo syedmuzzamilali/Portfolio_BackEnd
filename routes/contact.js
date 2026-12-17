@@ -115,7 +115,7 @@ const getFromAddress = () => {
 router.post('/', [
   body('name').trim().isLength({ min: 1 }).withMessage('Name is required'),
   body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
-  body('subject').trim().isLength({ min: 1 }).withMessage('Subject is required'),
+  body('subject').optional({ checkFalsy: true }).trim(),
   body('message').trim().isLength({ min: 10 }).withMessage('Message must be at least 10 characters')
 ], async (req, res) => {
   try {
@@ -130,7 +130,7 @@ router.post('/', [
     const contact = new Contact({
       name,
       email,
-      subject,
+      subject: subject?.trim() || 'Portfolio inquiry',
       message
     });
 

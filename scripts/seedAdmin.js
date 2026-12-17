@@ -8,17 +8,21 @@ const User = require('../models/User');
     await mongoose.connect(mongoUri, { useNewUrlParser: true, useUnifiedTopology: true });
     console.log('✅ MongoDB connected');
 
-    const email = process.env.ADMIN_EMAIL || 'admin@example.com';
+    const email = process.env.ADMIN_EMAIL;
     const username = process.env.ADMIN_USERNAME || 'admin';
-    const password = process.env.ADMIN_PASSWORD || 'admin123';
+    const password = process.env.ADMIN_PASSWORD;
+    if (!email || !password || password.length < 8) {
+      throw new Error('Set ADMIN_EMAIL and ADMIN_PASSWORD (at least 8 characters) before running this script.');
+    }
 
     let user = await User.findOne({ email });
     if (user) {
-      console.log(`ℹ️  Admin already exists: ${email}`);
+      user.password = password;
+      await user.save();
+      console.log(`✅ Admin password reset: ${email}`);
     } else {
       user = await User.create({ email, username, password, role: 'admin', isActive: true });
       console.log(`✅ Admin created: ${email}`);
-      console.log('⚠️ Note: Password is stored as provided (no hashing in current User model). Use only for local/dev.');
     }
 
     await mongoose.disconnect();

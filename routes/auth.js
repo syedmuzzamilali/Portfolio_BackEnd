@@ -2,12 +2,12 @@ const express = require('express');
 const jwt = require('jsonwebtoken');
 const { body, validationResult } = require('express-validator');
 const User = require('../models/User');
-const { auth } = require('../middleware/auth');
+const { auth, adminOnly } = require('../middleware/auth');
 
 const router = express.Router();
 
 // Register admin user (one-time setup)
-router.post('/register', [
+router.post('/register', auth, adminOnly, [
   body('username').trim().isLength({ min: 3 }).withMessage('Username must be at least 3 characters'),
   body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
   body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters')
@@ -63,7 +63,7 @@ router.post('/login', [
     const { email, password } = req.body;
 
     // Find user
-    const user = await User.findOne({ email });
+    const user = await User.findOne({ email }).select('+password');
     if (!user || !user.isActive) {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
@@ -160,7 +160,7 @@ router.put('/change-password', auth, [
     }
 
     const { currentPassword, newPassword } = req.body;
-    const user = req.user;
+    const user = await User.findById(req.user._id).select('+password');
 
     // Verify current password
     const isMatch = await user.comparePassword(currentPassword);

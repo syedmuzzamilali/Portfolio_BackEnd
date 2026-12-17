@@ -102,8 +102,6 @@ if (!RATE_LIMIT_DISABLED) {
       legacyHeaders: false,
       skip: (req, res) => {
         if (req.method === 'OPTIONS') return true;
-        const authHeader = req.headers['authorization'] || '';
-        if (authHeader.startsWith('Bearer ')) return true; // allow authenticated users (admin dashboard)
         return false;
       },
       message: 'Too many requests from this IP, please try again later.'
@@ -225,6 +223,11 @@ if (!adminRoutes) {
 // ========================================
 app.get('/api/v1/health', (req, res) => {
   res.json({ status: 'healthy', timestamp: new Date(), uptime: process.uptime(), version: '1.0.0' });
+});
+
+app.get('/api/v1/ready', (req, res) => {
+  const ready = mongoose.connection.readyState === 1;
+  res.status(ready ? 200 : 503).json({ status: ready ? 'ready' : 'unavailable' });
 });
 
 // Minimal health endpoint for container orchestrators / Docker
