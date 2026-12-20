@@ -65,7 +65,7 @@ const certificateSchema = new mongoose.Schema({
     trim: true,
     unique: true,
     sparse: true,
-    default: null
+    set: value => value === null || (typeof value === 'string' && !value.trim()) ? undefined : value
   },
   credentialUrl: {
     type: String,
@@ -292,7 +292,6 @@ certificateSchema.index({ expiryDate: 1 });
 certificateSchema.index({ certificateType: 1, status: 1 });
 certificateSchema.index({ level: 1 });
 certificateSchema.index({ 'skills.name': 1 });
-certificateSchema.index({ credentialId: 1 });
 certificateSchema.index({ educationId: 1 });
 certificateSchema.index({ 'verification.isVerified': 1 });
 

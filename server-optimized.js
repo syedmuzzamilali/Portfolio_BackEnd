@@ -10,6 +10,14 @@ const hpp = require('hpp');
 require('dotenv').config();
 
 const app = express();
+if (process.env.NODE_ENV === 'production' && (process.env.JWT_SECRET?.length ?? 0) < 32) {
+  throw new Error('Set JWT_SECRET to at least 32 characters.');
+}
+const trustedProxyHops = Number(process.env.TRUST_PROXY_HOPS || 0);
+if (!Number.isSafeInteger(trustedProxyHops) || trustedProxyHops < 0) {
+  throw new Error('TRUST_PROXY_HOPS must be a non-negative integer.');
+}
+app.set('trust proxy', trustedProxyHops);
 
 // ========================================
 // DATABASE CONNECTION
@@ -74,7 +82,7 @@ app.use(helmet({
 }));
 
 // Parse multiple frontend URLs from environment variable
-const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:3000')
+const allowedOrigins = (process.env.FRONTEND_URL || 'http://localhost:3000,http://127.0.0.1:3000')
   .split(',')
   .map(url => url.trim());
 
@@ -86,7 +94,7 @@ app.use(cors({
     if (allowedOrigins.indexOf(origin) !== -1) {
       callback(null, true);
     } else {
-      callback(new Error('Not allowed by CORS'));
+      callback(Object.assign(new Error('Origin is not allowed.'), { code: 'ORIGIN_DENIED' }));
     }
   },
   credentials: true
@@ -97,7 +105,7 @@ const RATE_LIMIT_DISABLED = String(process.env.RATE_LIMIT_DISABLED || '').toLowe
 if (!RATE_LIMIT_DISABLED) {
     const limiter = rateLimit({
       windowMs: 15 * 60 * 1000, // 15 minutes
-      max: 100, // limit each IP to 100 requests per windowMs
+      max: 1000, // Five administrators on the same network share this budget
       standardHeaders: true,
       legacyHeaders: false,
       skip: (req, res) => {
@@ -118,104 +126,34 @@ app.use(mongoSanitize());
 app.use(xss());
 app.use(hpp());
 
-// ========================================
-// OPTIMIZED ROUTES
-// ========================================
+const { auth, adminOnly } = require('./middleware/auth');
+const routes = {
+  about: require('./routes/about'),
+  categories: require('./routes/categories'),
+  certifications: require('./routes/certifications'),
+  contact: require('./routes/contact'),
+  education: require('./routes/education'),
+  experience: require('./routes/experience'),
+  github: require('./routes/github'),
+  hero: require('./routes/hero'),
+  institutes: require('./routes/institutes'),
+  projects: require('./routes/projects'),
+  resumes: require('./routes/resumes'),
+  screenshot: require('./routes/screenshot'),
+  settings: require('./routes/settings'),
+  skills: require('./routes/skills'),
+  upload: require('./routes/upload')
+};
 
-// Import optimized routes (safe: don't throw if missing)
-let adminRoutes = null;
-let publicRoutes = null;
-try {
-  adminRoutes = require('./routes/admin/optimized');
-} catch (e) {
-  console.warn('Optimized admin routes not found:', e && e.message);
-  adminRoutes = null;
-}
-
-try {
-  publicRoutes = require('./routes/public/optimized');
-} catch (e) {
-  console.warn('Optimized public routes not found:', e && e.message);
-  publicRoutes = null;
-}
-
-// Authentication routes are loaded from routes/auth.js via the auto-mount below
-
-if (adminRoutes) app.use('/api/v1/admin', adminRoutes);
-if (publicRoutes) app.use('/api/v1/public', publicRoutes);
-
-// Fallback: if optimized public/admin routes are not available, auto-load individual route files
-const fs = require('fs');
-const path = require('path');
-if (!publicRoutes) {
-  try {
-    const publicRouter = require('express').Router();
-    const routesDir = path.join(__dirname, 'routes');
-    if (fs.existsSync(routesDir)) {
-      const files = fs.readdirSync(routesDir).filter(f => f.endsWith('.js'));
-      files.forEach(file => {
-        try {
-          const routePath = `/${path.basename(file, '.js')}`;
-          const routeModule = require(path.join(routesDir, file));
-          // Special case: auth should be mounted at /api/v1/auth
-          if (path.basename(file, '.js') === 'auth') {
-            app.use('/api/v1/auth', routeModule);
-            console.log('Mounted', file, '-> /api/v1/auth');
-          } else {
-            // Wrap public routes so only safe methods are allowed for public access
-            // Admin/full-CRUD endpoints remain available under /api/v1/admin
-            publicRouter.use(routePath,
-              (req, res, next) => {
-                // Allow only read-only methods for public API
-                if (req.method !== 'GET' && req.method !== 'HEAD') {
-                  return res.status(403).json({ message: 'Public read-only endpoint' });
-                }
-                next();
-              },
-              routeModule
-            );
-            console.log('Mounted', file, '-> /api/v1/public' + routePath, '(read-only)');
-          }
-        } catch (err) {
-          console.warn('Failed to mount route', file, '-', err && err.message);
-        }
-      });
-      app.use('/api/v1/public', publicRouter);
-    }
-  } catch (err) {
-    console.warn('Auto-mount public routes failed:', err && err.message);
-  }
-}
-
-if (!adminRoutes) {
-  try {
-    // It's fine to reuse the same route files under /api/v1/admin so admin-only handlers inside routes work.
-    const adminRouter = require('express').Router();
-    const rootRouter = require('express').Router();
-    const routesDir = path.join(__dirname, 'routes');
-    if (fs.existsSync(routesDir)) {
-      const files = fs.readdirSync(routesDir).filter(f => f.endsWith('.js'));
-      files.forEach(file => {
-        try {
-          const routePath = `/${path.basename(file, '.js')}`;
-          const routeModule = require(path.join(routesDir, file));
-          // Skip auth (already mounted at /api/v1/auth)
-          if (path.basename(file, '.js') === 'auth') return;
-          adminRouter.use(routePath, routeModule);
-          rootRouter.use(routePath, routeModule);
-          console.log('Mounted', file, '-> /api/v1/admin' + routePath);
-          console.log('Mounted', file, '-> /api/v1' + routePath);
-        } catch (err) {
-          console.warn('Failed to mount admin route', file, '-', err && err.message);
-        }
-      });
-      app.use('/api/v1/admin', adminRouter);
-      app.use('/api/v1', rootRouter);
-      
-    }
-  } catch (err) {
-    console.warn('Auto-mount admin routes failed:', err && err.message);
-  }
+app.use('/api/v1/auth', require('./routes/auth'));
+app.get('/api/v1/admin/overview', auth, adminOnly, require('./routes/adminOverview'));
+for (const [name, router] of Object.entries(routes)) {
+  app.use(`/api/v1/${name}`, router);
+  app.use(`/api/v1/admin/${name}`, auth, adminOnly, router);
+  app.use(`/api/v1/public/${name}`, (req, res, next) => {
+    if (req.method === 'GET' || req.method === 'HEAD') return next();
+    res.status(403).json({ message: 'Public read-only endpoint' });
+  }, router);
 }
 
 // ========================================
@@ -235,6 +173,13 @@ app.get('/health', (req, res) => res.status(200).json({ status: 'ok' }));
 
 // ERROR HANDLING
 app.use((err, req, res, next) => {
+  if (err.code === 'ORIGIN_DENIED') return res.status(403).json({ message: err.message });
+  if (err.code === 'CERTIFICATE_FORMAT') return res.status(415).json({ message: err.message });
+  if (err.type === 'entity.parse.failed') return res.status(400).json({ message: 'Invalid JSON.' });
+  if (err.type === 'entity.too.large' || err.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({ message: 'Upload is too large.' });
+  }
+  if (err instanceof require('multer').MulterError) return res.status(400).json({ message: err.message });
   console.error('Error:', err);
   res.status(500).json({ error: 'Internal server error', code: 'INTERNAL_ERROR' });
 });
@@ -249,42 +194,6 @@ const PORT = process.env.PORT || 5000;
 
 app.listen(PORT, () => {
   console.log('🚀 Optimized API Server running on port', PORT);
-  // Schedule periodic screenshot refresh of stale projects if CRON_SECRET is configured
-  const cronSecret = process.env.CRON_SECRET;
-  const refreshMs = 6 * 60 * 60 * 1000; // 6 hours
-  const target = `http://localhost:${PORT}/api/v1/admin/projects/generate-screenshots?onlyStale=true`;
-
-  async function triggerRefresh() {
-    try {
-      const res = await fetch(target, {
-        method: 'POST',
-        headers: cronSecret ? { 'x-cron-key': cronSecret } : {},
-        timeout: 10000
-      });
-      if (!res.ok) {
-        console.debug(`Screenshot refresh returned ${res.status}`);
-      } else {
-        const txt = await res.text();
-        console.log('🖼️  Screenshot refresh:', res.status, txt.slice(0, 180));
-      }
-    } catch (e) {
-      console.debug('Screenshot refresh skipped:', e && e.message);
-    }
-  }
-
-  // Kick off once after startup (delayed) to avoid cold DB - but don't let it crash the server
-  if (cronSecret) {
-    setTimeout(() => {
-      triggerRefresh().catch(err => console.warn('Unhandled refresh error:', err && err.message));
-    }, 60_000);
-    // Repeat every 6 hours only if CRON_SECRET is set
-    setInterval(() => {
-      triggerRefresh().catch(err => console.warn('Unhandled refresh error:', err && err.message));
-    }, refreshMs);
-  } else {
-    console.log('ℹ️  CRON_SECRET not set, screenshot refresh disabled');
-  }
-
   // Auto-start email watching if email is configured
   if (process.env.EMAIL_USER && process.env.EMAIL_PASS && process.env.CONTACT_DISABLE_EMAIL !== 'true') {
     setTimeout(async () => {

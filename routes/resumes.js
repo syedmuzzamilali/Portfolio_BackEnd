@@ -63,7 +63,7 @@ router.get('/', async (req, res) => {
 
     const resumes = await Resume.find(query)
       .sort({ isDefault: -1, createdAt: -1 })
-      .populate({ path: 'uploadedBy', select: 'username email', strictPopulate: false });
+      .select('-uploadedBy');
 
     res.json({ resumes });
   } catch (error) {
@@ -76,7 +76,7 @@ router.get('/', async (req, res) => {
 router.get('/:id', async (req, res) => {
   try {
     const resume = await Resume.findById(req.params.id)
-      .populate({ path: 'uploadedBy', select: 'username email', strictPopulate: false });
+      .select('-uploadedBy');
     
     if (!resume || !resume.isActive) {
       return res.status(404).json({ message: 'Resume not found' });
@@ -94,7 +94,11 @@ router.post('/upload', auth, adminOnly, upload.single('file'), [
   body('type').isIn(['resume', 'cv', 'cover-letter', 'portfolio', 'other']).withMessage('Invalid resume type'),
   body('description').optional().trim(),
   body('version').optional().trim(),
-  body('tags').optional().isArray().withMessage('Tags must be an array')
+  body('tags').optional().customSanitizer(value => {
+    if (typeof value !== 'string') return value;
+    try { return JSON.parse(value); } catch { return value; }
+  }).isArray().withMessage('Tags must be an array'),
+  body('tags.*').isString().trim()
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -136,7 +140,7 @@ router.post('/upload', auth, adminOnly, upload.single('file'), [
       size: req.file.size,
       url: result.secure_url,
       publicId: result.public_id,
-      tags: req.body.tags ? JSON.parse(req.body.tags) : [],
+      tags: req.body.tags?.filter(Boolean) || [],
       isActive: req.body.isActive !== 'false',
       isDefault: req.body.isDefault === 'true',
       uploadedBy: req.user.id
@@ -158,7 +162,9 @@ router.put('/:id', auth, adminOnly, [
   body('type').optional().isIn(['resume', 'cv', 'cover-letter', 'portfolio', 'other']).withMessage('Invalid resume type'),
   body('description').optional().trim(),
   body('version').optional().trim(),
-  body('tags').optional().isArray().withMessage('Tags must be an array')
+  body('tags').optional().isArray().withMessage('Tags must be an array'),
+  body('tags.*').isString(),
+  body('isActive').optional().isBoolean()
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -171,12 +177,12 @@ router.put('/:id', auth, adminOnly, [
       return res.status(404).json({ message: 'Resume not found' });
     }
 
-    const updateData = { ...req.body };
-    if (updateData.tags) {
-      updateData.tags = updateData.tags.filter(tag => tag.trim() !== '');
+    const updates = {};
+    for (const key of ['title', 'type', 'description', 'version', 'isActive']) {
+      if (Object.hasOwn(req.body, key)) updates[key] = req.body[key];
     }
-
-    Object.assign(resume, updateData);
+    if (req.body.tags) updates.tags = req.body.tags.map(tag => tag.trim()).filter(Boolean);
+    resume.set(updates);
     await resume.save();
 
     res.json({ message: 'Resume updated successfully', resume });
@@ -243,14 +249,12 @@ router.put('/:id/set-default', auth, adminOnly, async (req, res) => {
 router.get('/:id/download', async (req, res) => {
   try {
     const resume = await Resume.findById(req.params.id);
-    if (!resume || !resume.isActive) {
-      return res.status(404).json({ message: 'Resume not found' });
+    if (!resume?.isActive || typeof resume.url !== 'string' || !/^https?:\/\//i.test(resume.url)) {
+      return res.status(404).json({ message: 'Resume file not found' });
     }
 
-    // Increment download count
-    await resume.incrementDownload();
-
-    // Redirect to Cloudinary URL for download
+    if (req.method !== 'HEAD') await Resume.updateOne({ _id: resume._id }, { $inc: { downloadCount: 1 } });
+    res.set('Cache-Control', 'no-store');
     res.redirect(resume.url);
   } catch (error) {
     console.error('Download resume error:', error);

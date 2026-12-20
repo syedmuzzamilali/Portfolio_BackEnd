@@ -1,3 +1,4 @@
+const { randomUUID } = require('node:crypto');
 const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 
@@ -7,11 +8,15 @@ const UserSchema = new mongoose.Schema({
   password: { type: String, required: true, select: false },
   role: { type: String, default: 'admin' },
   isActive: { type: Boolean, default: true },
-  lastLogin: Date
-}, { strict: false, timestamps: true });
+  lastLogin: Date,
+  authVersion: { type: String, default: null }
+}, { strict: false, timestamps: true, optimisticConcurrency: true });
 
 UserSchema.pre('save', async function() {
-  if (this.isModified('password')) this.password = await bcrypt.hash(this.password, 12);
+  if (this.isModified('password')) {
+    this.password = await bcrypt.hash(this.password, 12);
+    this.authVersion = randomUUID();
+  }
 });
 
 UserSchema.methods.comparePassword = async function(password) {

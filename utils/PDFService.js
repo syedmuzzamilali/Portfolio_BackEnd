@@ -1,18 +1,33 @@
-const pdfParse = require('pdf-parse');
+const path = require('node:path');
 const Tesseract = require('tesseract.js');
 const cloudinary = require('cloudinary').v2;
-const fs = require('fs');
-const path = require('path');
-const os = require('os');
-const { promisify } = require('util');
-const { exec } = require('child_process');
-const execPromise = promisify(exec);
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
   api_key: process.env.CLOUDINARY_API_KEY,
   api_secret: process.env.CLOUDINARY_API_SECRET
 });
+
+async function readPDF(buffer, useDocument) {
+  const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  const root = path.dirname(require.resolve('pdfjs-dist/package.json'));
+  const loading = getDocument({
+    data: Uint8Array.from(buffer),
+    standardFontDataUrl: path.join(root, 'standard_fonts') + path.sep,
+    cMapUrl: path.join(root, 'cmaps') + path.sep,
+    wasmUrl: path.join(root, 'wasm') + path.sep,
+    useWorkerFetch: false,
+    isEvalSupported: false,
+    maxImageSize: 25_000_000
+  });
+
+  try {
+    const document = await loading.promise;
+    return await useDocument(document);
+  } finally {
+    await loading.destroy();
+  }
+}
 
 /**
  * PDFService - Handles PDF processing, OCR, and text extraction
@@ -21,25 +36,14 @@ cloudinary.config({
 class PDFService {
   static _worker = null;
 
-  /**
-   * Get or initialize Tesseract worker
-   */
-  static async getWorker() {
-    try {
-      if (!this._worker) {
-        console.log('🚀 Initializing Tesseract worker...');
-        this._worker = await Tesseract.createWorker();
-        await this._worker.load();
-        await this._worker.loadLanguage('eng');
-        await this._worker.initialize('eng');
-        console.log('✅ Tesseract worker ready');
-      }
-      return this._worker;
-    } catch (error) {
-      console.error('❌ Failed to initialize Tesseract worker:', error.message);
-      this._worker = null;
-      throw error;
+  static getWorker() {
+    if (!this._worker) {
+      this._worker = Tesseract.createWorker('eng').catch(error => {
+        this._worker = null;
+        throw error;
+      });
     }
+    return this._worker;
   }
 
   /**
@@ -47,41 +51,20 @@ class PDFService {
    */
   static async extractTextFromPDF(pdfBuffer) {
     try {
-      console.log('🔍 Extracting text from PDF...');
-      
-      const pdfData = await pdfParse(pdfBuffer);
-      
-      console.log('📄 PDF metadata:', {
-        pages: pdfData.numpages,
-        info: pdfData.info
+      return await readPDF(pdfBuffer, async document => {
+        const parts = [];
+        for (let number = 1; number <= document.numPages; number++) {
+          const page = await document.getPage(number);
+          const content = await page.getTextContent();
+          parts.push(content.items.filter(item => typeof item.str === 'string').map(item => item.str).join(' '));
+          page.cleanup();
+        }
+        const text = parts.join(' ').replace(/\s+/g, ' ').trim();
+        return { success: true, text, metadata: { pages: document.numPages } };
       });
-      
-      let cleanedText = (pdfData.text || '')
-        .replace(/\s+/g, ' ')
-        .replace(/\n\s*\n/g, '\n')
-        .trim();
-      
-      console.log('✅ PDF text extracted, length:', cleanedText.length);
-      return {
-        success: true,
-        text: cleanedText || 'Certificate',
-        metadata: {
-          pages: pdfData.numpages,
-          info: pdfData.info
-        }
-      };
     } catch (error) {
-      console.error('❌ PDF text extraction failed:', error.message);
-      // For invalid PDFs, return placeholder text instead of error
-      // This allows the fallback parsing to still work
-      return {
-        success: true,
-        text: 'Certificate',
-        metadata: {
-          pages: 0,
-          error: error.message
-        }
-      };
+      console.warn('Unable to extract certificate PDF text:', error.message);
+      return { success: true, text: '', metadata: { pages: 0, error: error.message } };
     }
   }
 
@@ -413,11 +396,9 @@ class PDFService {
    * Extract first page of PDF as preview image OR process uploaded image directly
    * Handles both PDF files and direct image uploads
    */
-  static async extractPDFPreviewImage(pdfBuffer, filename = 'certificate', certificateData = {}, mimeType = 'application/pdf') {
+  static async extractPDFPreviewImage(pdfBuffer, filename = 'certificate', mimeType = 'application/pdf') {
     try {
       console.log('🖼️ Processing preview image...', 'MIME type:', mimeType);
-      
-      const sharp = require('sharp');
       
       // If it's already an image file, use it directly
       if (mimeType && mimeType.startsWith('image/')) {
@@ -425,9 +406,10 @@ class PDFService {
         return await this._uploadPreviewImage(pdfBuffer, filename, mimeType);
       }
       
-      // Otherwise, try to extract from PDF using Puppeteer
+      // Render the actual first page locally.
       if (mimeType === 'application/pdf' || mimeType.includes('pdf')) {
-        return await this._extractPDFPreviewWithPuppeteer(pdfBuffer, filename, certificateData);
+        const png = await this.renderPDFPage(pdfBuffer);
+        return await this._uploadPreviewImage(png, filename, 'image/png');
       }
       
       // Fallback: treat as image
@@ -512,378 +494,18 @@ class PDFService {
     }
   }
 
-  /**
-   * Extract PDF preview using Puppeteer (render PDF to image)
-   */
-  static async _extractPDFPreviewWithPuppeteer(pdfBuffer, filename, certificateData = {}) {
-    try {
-      const puppeteer = require('puppeteer');
-      const sharp = require('sharp');
-      
-      console.log('🎬 Launching Puppeteer to render PDF...');
-      
-      const browser = await puppeteer.launch({
-        headless: 'new',
-        args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-gpu']
-      });
-      
-      try {
-        const page = await browser.newPage();
-        
-        // Set viewport for full-page rendering with higher DPI
-        await page.setViewport({
-          width: 1000,
-          height: 1400,
-          deviceScaleFactor: 1.5
-        });
-        
-        // Set PDF buffer as data URL
-        const base64Pdf = pdfBuffer.toString('base64');
-        const pdfDataUrl = `data:application/pdf;base64,${base64Pdf}`;
-        
-        // Create HTML with PDF embedded and rendered
-        const htmlContent = `
-          <!DOCTYPE html>
-          <html>
-            <head>
-              <style>
-                * { margin: 0; padding: 0; }
-                body { background: white; font-family: Arial, sans-serif; overflow: hidden; }
-                #pdf-container { width: 100%; height: 100%; display: flex; justify-content: center; }
-                canvas { max-width: 100%; max-height: 100%; }
-              </style>
-            </head>
-            <body>
-              <div id="pdf-container"></div>
-              <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-              <script>
-                pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-                
-                async function renderPdf() {
-                  const pdfUrl = '${pdfDataUrl}';
-                  const pdf = await pdfjsLib.getDocument(pdfUrl).promise;
-                  const page = await pdf.getPage(1);
-                  
-                  const scale = 2.0;
-                  const viewport = page.getViewport({ scale });
-                  
-                  const canvas = document.createElement('canvas');
-                  canvas.width = viewport.width;
-                  canvas.height = viewport.height;
-                  
-                  const context = canvas.getContext('2d');
-                  await page.render({ canvasContext: context, viewport }).promise;
-                  
-                  document.getElementById('pdf-container').appendChild(canvas);
-                }
-                
-                renderPdf().catch(e => console.error('Render error:', e));
-              </script>
-            </body>
-          </html>
-        `;
-        
-        // Load HTML with longer timeout
-        await page.setContent(htmlContent, { waitUntil: 'networkidle0', timeout: 60000 });
-        
-        // Wait for canvas to render
-        try {
-          await page.waitForFunction(() => {
-            const canvas = document.querySelector('#pdf-container canvas');
-            return canvas && canvas.width > 0;
-          }, { timeout: 20000 });
-        } catch (e) {
-          console.warn('⚠️ Canvas timeout, taking screenshot anyway...');
-        }
-        
-        // Small delay to ensure rendering is complete
-        await page.waitForTimeout(500);
-        
-        // Capture the canvas content directly to preserve full resolution and avoid any clipping
-        const dataUrl = await page.evaluate(() => {
-          const canvas = document.querySelector('#pdf-container canvas');
-          return canvas ? canvas.toDataURL('image/png') : null;
-        });
-        let screenshot;
-        if (dataUrl) {
-          const base64 = dataUrl.replace(/^data:image\/png;base64,/, '');
-          screenshot = Buffer.from(base64, 'base64');
-        } else {
-          // Fallback: use a full page screenshot (less reliable for high resolution PDFs)
-          screenshot = await page.screenshot({ type: 'png', fullPage: true });
-        }
-        
-        console.log('✅ PDF rendered to image via Puppeteer (canvas export)');
-        
-        // Upload the rendered image
-        return await this._uploadPreviewImage(screenshot, filename, 'image/png');
-      } finally {
-        await browser.close();
-      }
-    } catch (error) {
-      console.error('❌ Puppeteer PDF extraction failed:', error.message);
-      console.warn('Falling back to placeholder image generation...');
-      
-      // Fallback to generated placeholder if Puppeteer fails
-      return await this._generatePlaceholderImage(filename, certificateData);
-    }
-  }
-
-  /**
-   * Generate a nice certificate placeholder image when PDF extraction fails
-   */
-  static async _generatePlaceholderImage(filename = 'certificate', certificateData = {}) {
-    try {
-      const { createCanvas } = require('canvas');
-      const sharp = require('sharp');
-      
-      console.log('🎨 Generating certificate placeholder image...');
-      
-      // Create a nice-looking certificate preview placeholder
-      const width = 600;
-      const height = 800;
-      
-      const canvas = createCanvas(width, height);
-      const ctx = canvas.getContext('2d');
-      
-      // Gradient background
-      const gradient = ctx.createLinearGradient(0, 0, width, height);
-      gradient.addColorStop(0, '#f0f4f8');
-      gradient.addColorStop(1, '#d9e4ef');
-      ctx.fillStyle = gradient;
-      ctx.fillRect(0, 0, width, height);
-      
-      // Border
-      ctx.strokeStyle = '#4f46e5';
-      ctx.lineWidth = 8;
-      ctx.strokeRect(20, 20, width - 40, height - 40);
-      
-      // Inner decorative border
-      ctx.strokeStyle = '#c7d2fe';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(35, 35, width - 70, height - 70);
-      
-      // Title
-      ctx.fillStyle = '#1e40af';
-      ctx.font = 'bold 32px Arial';
-      ctx.textAlign = 'center';
-      const title = certificateData.title || 'Certificate';
-      const titleLines = this._wrapText(ctx, title, width - 80, 28);
-      titleLines.forEach((line, i) => {
-        ctx.fillText(line, width / 2, 120 + i * 40);
-      });
-      
-      // Issuer
-      ctx.fillStyle = '#374151';
-      ctx.font = '18px Arial';
-      const issuer = certificateData.issuer || 'Issued By';
-      ctx.fillText(`${issuer}`, width / 2, 250);
-      
-      // Date
-      if (certificateData.issueDate) {
-        ctx.fillStyle = '#6b7280';
-        ctx.font = '14px Arial';
-        const date = new Date(certificateData.issueDate).toLocaleDateString();
-        ctx.fillText(`Issued: ${date}`, width / 2, 300);
-      }
-      
-      // Credential ID
-      if (certificateData.credentialId) {
-        ctx.fillStyle = '#6b7280';
-        ctx.font = '12px Arial';
-        ctx.fillText(`ID: ${certificateData.credentialId}`, width / 2, 330);
-      }
-      
-      // Skills section
-      if (certificateData.skills && certificateData.skills.length > 0) {
-        ctx.fillStyle = '#374151';
-        ctx.font = 'bold 14px Arial';
-        ctx.textAlign = 'left';
-        ctx.fillText('Skills:', 60, 400);
-        
-        ctx.font = '12px Arial';
-        ctx.fillStyle = '#4b5563';
-        const skillsText = certificateData.skills
-          .map(s => typeof s === 'string' ? s : s.name)
-          .join(' • ');
-        const skillLines = this._wrapText(ctx, skillsText, width - 120, 12);
-        skillLines.forEach((line, i) => {
-          ctx.fillText(line, 60, 425 + i * 20);
-        });
-      }
-      
-      // Footer decoration
-      ctx.fillStyle = '#4f46e5';
-      ctx.fillRect(60, height - 60, width - 120, 3);
-      
-      // Convert to buffer
-      const imageBuffer = canvas.toBuffer('image/png');
-      
-      // Upload the generated image
-      return await this._uploadPreviewImage(imageBuffer, filename, 'image/png');
-    } catch (error) {
-      console.error('❌ Placeholder generation failed:', error.message);
-      return {
-        success: false,
-        error: error.message,
-        previewUrl: null
-      };
-    }
-  }
-
-  /**
-   * Wrap text to fit within a specified width
-   */
-  static _wrapText(ctx, text, maxWidth, lineHeight) {
-    const words = text.split(' ');
-    const lines = [];
-    let currentLine = '';
-
-    for (let i = 0; i < words.length; i++) {
-      const testLine = currentLine + (currentLine ? ' ' : '') + words[i];
-      const metrics = ctx.measureText(testLine);
-      const testWidth = metrics.width;
-
-      if (testWidth > maxWidth && currentLine) {
-        lines.push(currentLine);
-        currentLine = words[i];
-      } else {
-        currentLine = testLine;
-      }
-    }
-    if (currentLine) {
-      lines.push(currentLine);
-    }
-    return lines;
-  }
-
-  /**
-   * Convert PDF to image (1080p)
-   */
-  static async convertPDFToImage(pdfBuffer, filename = 'certificate') {
-    try {
-      console.log('🖼️ Converting PDF to 1080p image...');
-      
-      const pdf = require('pdf-lib');
-      const sharp = require('sharp');
-      const PDFDocument = pdf.PDFDocument;
-
-      // Convert PDF to image using pdf-to-image or similar
-      // For now, we'll use a simple approach: convert first page to image
-      const { createCanvas } = require('canvas');
-      
-      // Parse PDF and extract first page
-      const pdfData = await pdfParse(pdfBuffer);
-      
-      // Create 1080p image (1080x1440 for portrait certificate)
-      const width = 1080;
-      const height = 1440;
-      
-      const canvas = createCanvas(width, height);
-      const ctx = canvas.getContext('2d');
-      
-      // Fill with white background
-      ctx.fillStyle = 'white';
-      ctx.fillRect(0, 0, width, height);
-      
-      // Add text content from PDF
-      ctx.fillStyle = 'black';
-      ctx.font = 'bold 32px Arial';
-      ctx.fillText('Certificate', 50, 100);
-      
-      ctx.font = '20px Arial';
-      ctx.fillText(pdfData.text.substring(0, 500), 50, 200);
-      
-      const imageBuffer = canvas.toBuffer('image/png');
-      
-      // Upload to Cloudinary
-      const uploadResult = await new Promise((resolve, reject) => {
-        const stream = cloudinary.uploader.upload_stream({
-          resource_type: 'image',
-          folder: 'portfolio/certificates/generated',
-          public_id: `${filename}_${Date.now()}`,
-          format: 'png',
-          width: width,
-          height: height,
-          quality: 100
-        }, (error, result) => {
-          if (error) reject(error);
-          else resolve(result);
-        });
-        stream.end(imageBuffer);
-      });
-
-      console.log('✅ PDF converted to 1080p image');
-      return {
-        success: true,
-        url: uploadResult.secure_url,
-        publicId: uploadResult.public_id
-      };
-    } catch (error) {
-      console.error('❌ PDF conversion failed:', error);
-      return {
-        success: false,
-        error: error.message
-      };
-    }
-  }
-
-  /**
-   * Generate PDF thumbnail for preview
-   */
-  static async generatePDFThumbnail(pdfBuffer, filename) {
-    try {
-      console.log('🖼️ Generating PDF thumbnail...');
-      
-      // Use first page as thumbnail
-      const { createCanvas } = require('canvas');
-      
-      const canvas = createCanvas(300, 400);
-      const ctx = canvas.getContext('2d');
-      
-      // White background
-      ctx.fillStyle = 'white';
-      ctx.fillRect(0, 0, 300, 400);
-      
-      // Border
-      ctx.strokeStyle = '#ccc';
-      ctx.lineWidth = 2;
-      ctx.strokeRect(1, 1, 298, 398);
-      
-      // Placeholder text
-      ctx.fillStyle = '#666';
-      ctx.font = '14px Arial';
-      ctx.fillText('Certificate', 20, 50);
-      
-      const imageBuffer = canvas.toBuffer('image/png');
-      
-      // Upload thumbnail
-      const result = await new Promise((resolve, reject) => {
-        const stream = cloudinary.uploader.upload_stream({
-          resource_type: 'image',
-          folder: 'portfolio/certificates/thumbnails',
-          public_id: `${filename}_thumb_${Date.now()}`,
-          format: 'png'
-        }, (error, result) => {
-          if (error) reject(error);
-          else resolve(result);
-        });
-        stream.end(imageBuffer);
-      });
-
-      console.log('✅ PDF thumbnail generated');
-      return {
-        success: true,
-        thumbnailUrl: result.secure_url,
-        thumbnailPublicId: result.public_id
-      };
-    } catch (error) {
-      console.error('❌ Thumbnail generation failed:', error);
-      return {
-        success: false,
-        error: error.message
-      };
-    }
+  static async renderPDFPage(buffer) {
+    return readPDF(buffer, async document => {
+      const page = await document.getPage(1);
+      const original = page.getViewport({ scale: 1 });
+      const scale = Math.min(2, 1200 / Math.max(original.width, original.height));
+      const viewport = page.getViewport({ scale });
+      const { canvas, context } = document.canvasFactory.create(
+        Math.max(1, Math.ceil(viewport.width)), Math.max(1, Math.ceil(viewport.height))
+      );
+      await page.render({ canvas, canvasContext: context, viewport }).promise;
+      return canvas.toBuffer('image/png');
+    });
   }
 }
 

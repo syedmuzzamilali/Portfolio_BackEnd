@@ -1,6 +1,22 @@
 const mongoose = require('mongoose');
-const Schema = new mongoose.Schema({}, { strict: false, timestamps: true });
-Schema.methods.incrementDownload = async function() { this.downloadCount = (this.downloadCount || 0) + 1; };
-const Model = mongoose.models.Resume || mongoose.model('Resume', Schema, 'resumes');
 
-module.exports = Model;
+const ResumeSchema = new mongoose.Schema({
+  title: String,
+  type: String,
+  description: String,
+  version: String,
+  fileName: String,
+  originalName: String,
+  mimeType: String,
+  fileExtension: String,
+  size: Number,
+  url: String,
+  publicId: String,
+  tags: [String],
+  isActive: { type: Boolean, default: true },
+  isDefault: { type: Boolean, default: false },
+  downloadCount: { type: Number, default: 0 },
+  uploadedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
+}, { strict: false, timestamps: true });
+
+module.exports = mongoose.model('Resume', ResumeSchema, 'resumes');

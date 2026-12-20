@@ -1,16 +1,38 @@
 const express = require('express');
-const jwt = require('jsonwebtoken');
+const rateLimit = require('express-rate-limit');
+const AuthSession = require('../models/AuthSession');
 const { body, validationResult } = require('express-validator');
 const User = require('../models/User');
-const { auth, adminOnly } = require('../middleware/auth');
+const { auth, adminOnly, createSession } = require('../middleware/auth');
 
 const router = express.Router();
+router.use((req, res, next) => {
+  res.set('Cache-Control', 'no-store');
+  next();
+});
+const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  standardHeaders: true,
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  message: { message: 'Too many sign-in attempts. Try again later.' }
+});
+
+const newPassword = field => body(field).isString().isLength({ min: 8 })
+  .custom(value => Buffer.byteLength(value) <= 72)
+  .withMessage('Use at least 8 characters and at most 72 bytes.');
+
+function publicProfile(user) {
+  const { _id, username, email, role, lastLogin } = user;
+  return { _id, username, email, role, lastLogin };
+}
 
 // Register admin user (one-time setup)
 router.post('/register', auth, adminOnly, [
   body('username').trim().isLength({ min: 3 }).withMessage('Username must be at least 3 characters'),
   body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
-  body('password').isLength({ min: 6 }).withMessage('Password must be at least 6 characters')
+  newPassword('password')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -31,7 +53,7 @@ router.post('/register', auth, adminOnly, [
     await user.save();
 
     // Generate token
-    const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    const token = await createSession(user);
 
     res.status(201).json({
       message: 'Admin user created successfully',
@@ -50,9 +72,9 @@ router.post('/register', auth, adminOnly, [
 });
 
 // Login
-router.post('/login', [
+router.post('/login', loginLimiter, [
   body('email').isEmail().normalizeEmail().withMessage('Valid email required'),
-  body('password').exists().withMessage('Password required')
+  body('password').isString().notEmpty().withMessage('Password required')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -64,7 +86,7 @@ router.post('/login', [
 
     // Find user
     const user = await User.findOne({ email }).select('+password');
-    if (!user || !user.isActive) {
+    if (!user?.isActive || user.role !== 'admin') {
       return res.status(401).json({ message: 'Invalid credentials' });
     }
 
@@ -74,12 +96,13 @@ router.post('/login', [
       return res.status(401).json({ message: 'Invalid credentials' });
     }
 
-    // Update last login
-    user.lastLogin = new Date();
-    await user.save();
-
-    // Generate token
-    const token = jwt.sign({ userId: user._id }, process.env.JWT_SECRET, { expiresIn: '7d' });
+    const lastLogin = new Date();
+    const activeUser = await User.updateOne(
+      { _id: user._id, authVersion: user.authVersion, isActive: true, role: 'admin' },
+      { $max: { lastLogin } }
+    );
+    if (!activeUser.matchedCount) return res.status(401).json({ message: 'Invalid credentials' });
+    const token = await createSession(user);
 
     res.json({
       message: 'Login successful',
@@ -89,7 +112,7 @@ router.post('/login', [
         username: user.username,
         email: user.email,
         role: user.role,
-        lastLogin: user.lastLogin
+        lastLogin
       }
     });
   } catch (error) {
@@ -98,15 +121,17 @@ router.post('/login', [
   }
 });
 
-// Get current user profile
-router.get('/profile', auth, async (req, res) => {
+router.post('/logout', auth, async (req, res, next) => {
   try {
-    const user = await User.findById(req.user._id).select('-password');
-    res.json({ user });
+    await AuthSession.deleteOne({ _id: req.sessionId });
+    res.sendStatus(204);
   } catch (error) {
-    console.error('Profile fetch error:', error);
-    res.status(500).json({ message: 'Server error' });
+    next(error);
   }
+});
+
+router.get('/profile', auth, (req, res) => {
+  res.json({ user: publicProfile(req.user) });
 });
 
 // Update profile
@@ -141,8 +166,9 @@ router.put('/profile', auth, [
     }
 
     await user.save();
-    res.json({ message: 'Profile updated successfully', user: user.toObject({ getters: true }) });
+    res.json({ message: 'Profile updated successfully', user: publicProfile(user) });
   } catch (error) {
+    if (error.name === 'VersionError') return res.status(409).json({ message: 'Account changed in another session. Try again.' });
     console.error('Profile update error:', error);
     res.status(500).json({ message: 'Server error' });
   }
@@ -150,8 +176,8 @@ router.put('/profile', auth, [
 
 // Change password
 router.put('/change-password', auth, [
-  body('currentPassword').exists().withMessage('Current password required'),
-  body('newPassword').isLength({ min: 6 }).withMessage('New password must be at least 6 characters')
+  body('currentPassword').isString().notEmpty().withMessage('Current password required'),
+  newPassword('newPassword')
 ], async (req, res) => {
   try {
     const errors = validationResult(req);
@@ -161,6 +187,10 @@ router.put('/change-password', auth, [
 
     const { currentPassword, newPassword } = req.body;
     const user = await User.findById(req.user._id).select('+password');
+
+    if (!user || user.authVersion !== req.user.authVersion) {
+      return res.status(401).json({ message: 'Sign in again to change your password.' });
+    }
 
     // Verify current password
     const isMatch = await user.comparePassword(currentPassword);
@@ -174,6 +204,7 @@ router.put('/change-password', auth, [
 
     res.json({ message: 'Password changed successfully' });
   } catch (error) {
+    if (error.name === 'VersionError') return res.status(409).json({ message: 'Account changed in another session. Try again.' });
     console.error('Password change error:', error);
     res.status(500).json({ message: 'Server error' });
   }

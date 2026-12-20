@@ -185,23 +185,28 @@ router.post('/', [
 // Get all contact messages (admin only)
 router.get('/', auth, adminOnly, async (req, res) => {
   try {
-    const { page = 1, limit = 10, isRead } = req.query;
+    const { isRead } = req.query;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 10));
     const query = {};
-
-    if (isRead !== undefined) {
-      query.isRead = isRead === 'true';
+    if (isRead !== undefined) query.isRead = isRead === 'true';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    if (search) {
+      const literalSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = ['name', 'email', 'subject'].map(field => ({ [field]: { $regex: literalSearch, $options: 'i' } }));
     }
 
-    const skip = (parseInt(page) - 1) * parseInt(limit);
+    const skip = (page - 1) * limit;
     const contacts = await Contact.find(query)
       .sort({ createdAt: -1 })
       .limit(parseInt(limit))
       .skip(skip);
 
-    const total = await Contact.countDocuments(query);
+    const [total, unread] = await Promise.all([Contact.countDocuments(query), Contact.countDocuments({ isRead: false })]);
 
     res.json({
       contacts,
+      unread,
       pagination: {
         page: parseInt(page),
         limit: parseInt(limit),

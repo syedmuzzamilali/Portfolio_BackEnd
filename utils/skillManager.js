@@ -3,6 +3,8 @@ const Project = require('../models/Project');
 const Certification = require('../models/Certification');
 const Education = require('../models/Education');
 
+const literalName = name => name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 class SkillManager {
   // Clean skill name helper
   _cleanSkillName(name) {
@@ -67,7 +69,7 @@ class SkillManager {
       // try to find by exact name match; fallback to case-insensitive match
       let skill = await Skill.findOne({ name: skillName });
       if (!skill) {
-        skill = await Skill.findOne({ name: { $regex: new RegExp(`^${skillName}$`, 'i') } });
+        skill = await Skill.findOne({ name: { $regex: new RegExp(`^${literalName(skillName)}$`, 'i') } });
       }
 
       if (!skill) {
@@ -83,7 +85,7 @@ class SkillManager {
         });
       } else {
         // Add source if not already present
-        const existingSource = skill.sources.find(s => s.referenceId.toString() === referenceId.toString());
+        const existingSource = skill.sources.find(entry => entry?.type === source && String(entry.referenceId) === String(referenceId));
         if (!existingSource) {
           skill.sources.push({ type: source, referenceId });
         }
@@ -102,7 +104,7 @@ class SkillManager {
     // If an object with a 'name' prop is passed (e.g., embedded skill), use that
     if (typeof identifier === 'object' && identifier !== null) {
       if (identifier.name) {
-        const byName = await Skill.findOne({ name: { $regex: new RegExp(`^${String(identifier.name).trim()}$`, 'i') } });
+        const byName = await Skill.findOne({ name: { $regex: new RegExp(`^${literalName(String(identifier.name).trim())}$`, 'i') } });
         return byName;
       }
       // If object contains _id property
@@ -117,7 +119,7 @@ class SkillManager {
       if (byId) return byId;
     }
     // Otherwise, try match by name (case-insensitive)
-    const byName = await Skill.findOne({ name: { $regex: new RegExp(`^${String(identifier).trim()}$`, 'i') } });
+    const byName = await Skill.findOne({ name: { $regex: new RegExp(`^${literalName(String(identifier).trim())}$`, 'i') } });
     return byName;
   }
 

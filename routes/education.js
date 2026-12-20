@@ -18,6 +18,15 @@ router.get('/', async (req, res) => {
 });
 
 // Get single education entry (public)
+router.get('/admin/all', auth, adminOnly, async (req, res, next) => {
+  try {
+    const education = await Education.find().sort({ order: 1, startDate: -1 });
+    res.json({ education });
+  } catch (error) {
+    next(error);
+  }
+});
+
 router.get('/:id', async (req, res) => {
   try {
     const education = await Education.findById(req.params.id);

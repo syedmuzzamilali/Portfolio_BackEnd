@@ -1,7 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const Institute = require('../models/Institute');
-const { auth } = require('../middleware/auth');
+const { auth, adminOnly } = require('../middleware/auth');
 
 // Get all institutes
 router.get('/', async (req, res) => {
@@ -30,7 +30,7 @@ router.get('/:id', async (req, res) => {
 });
 
 // Create new institute
-router.post('/', auth, async (req, res) => {
+router.post('/', auth, adminOnly, async (req, res) => {
   try {
     const instituteData = {
       name: req.body.name,
@@ -59,7 +59,7 @@ router.post('/', auth, async (req, res) => {
 });
 
 // Update institute
-router.put('/:id', auth, async (req, res) => {
+router.put('/:id', auth, adminOnly, async (req, res) => {
   try {
     const institute = await Institute.findByIdAndUpdate(
       req.params.id,
@@ -94,7 +94,7 @@ router.put('/:id', auth, async (req, res) => {
 });
 
 // Delete institute (soft delete)
-router.delete('/:id', auth, async (req, res) => {
+router.delete('/:id', auth, adminOnly, async (req, res) => {
   try {
     const institute = await Institute.findByIdAndUpdate(
       req.params.id,

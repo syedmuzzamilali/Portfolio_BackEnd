@@ -1,6 +1,7 @@
 const express = require('express');
 const { body, validationResult, param } = require('express-validator');
 const Certification = require('../models/Certification');
+const publicAttachments = require('../utils/publicAttachments');
 const { auth, adminOnly } = require('../middleware/auth');
 const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
@@ -26,13 +27,12 @@ const upload = multer({
       'image/jpeg',
       'image/jpg',
       'image/png',
-      'image/webp',
-      'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      'image/webp'
     ];
     if (allowedTypes.includes(file.mimetype)) {
       cb(null, true);
     } else {
-      cb(new Error('Invalid file type. Only PDF, images, and Word documents are allowed.'));
+      cb(Object.assign(new Error('Upload a PDF, JPG, PNG, or WebP certificate.'), { code: 'CERTIFICATE_FORMAT' }));
     }
   }
 });
@@ -55,7 +55,7 @@ router.get('/', async (req, res) => {
 
     res.json({
       success: true,
-      certifications,
+      certifications: certifications.map(publicAttachments),
       count: certifications.length
     });
   } catch (error) {
@@ -91,7 +91,7 @@ router.get('/:id', [
 
     res.json({
       success: true,
-      certification
+      certification: publicAttachments(certification)
     });
   } catch (error) {
     console.error('Get certification by ID error:', error);
@@ -112,7 +112,7 @@ router.get('/:id', [
 router.get('/admin/all', auth, adminOnly, async (req, res) => {
   try {
     const page = Math.max(1, parseInt(req.query.page) || 1);
-    const limit = Math.min(100, parseInt(req.query.limit) || 20);
+    const limit = Math.max(1, Math.min(100, parseInt(req.query.limit, 10) || 20));
     const skip = (page - 1) * limit;
 
     const query = {};
@@ -121,12 +121,11 @@ router.get('/admin/all', auth, adminOnly, async (req, res) => {
       query.status = req.query.status;
     }
 
-    if (req.query.search) {
-      query.$or = [
-        { title: { $regex: req.query.search, $options: 'i' } },
-        { issuer: { $regex: req.query.search, $options: 'i' } },
-        { credentialId: { $regex: req.query.search, $options: 'i' } }
-      ];
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    if (search) {
+      const literalSearch = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      query.$or = ['title', 'issuer', 'issuingAuthority', 'credentialId']
+        .map(field => ({ [field]: { $regex: literalSearch, $options: 'i' } }));
     }
 
     const total = await Certification.countDocuments(query);
@@ -273,6 +272,9 @@ router.post('/', auth, adminOnly, [
       certification
     });
   } catch (error) {
+    if (error.code === 11000 && error.keyPattern?.credentialId) {
+      return res.status(409).json({ success: false, message: 'A certificate already uses this credential ID.' });
+    }
     console.error('Create certification error:', error);
     res.status(500).json({
       success: false,
@@ -445,6 +447,9 @@ router.put('/:id', [
       certification
     });
   } catch (error) {
+    if (error.code === 11000 && error.keyPattern?.credentialId) {
+      return res.status(409).json({ success: false, message: 'A certificate already uses this credential ID.' });
+    }
     console.error('Update certification error:', error);
     res.status(500).json({
       success: false,
@@ -627,7 +632,6 @@ router.post('/extract-details', auth, adminOnly, upload.single('file'), async (r
       previewImageResult = await PDFService.extractPDFPreviewImage(
         req.file.buffer,
         req.file.originalname.replace(/\.[^.]+$/, ''),
-        extractedInfo,
         req.file.mimetype
       );
       // Upload the original PDF to Cloudinary (raw) if configured
@@ -755,7 +759,6 @@ router.post('/with-autofill', auth, adminOnly, upload.single('file'), async (req
       previewImageResult = await PDFService.extractPDFPreviewImage(
         req.file.buffer,
         req.file.originalname.replace(/\.[^.]+$/, ''),
-        previewData,
         req.file.mimetype
       );
       console.log('Preview extraction result:', previewImageResult);
@@ -844,21 +847,9 @@ router.post('/:id/generate-image', [
       });
     }
 
-    // Determine the source file URL from primaryFile (images/PDFs) or fallback to certificateFile
-    const primaryFile = certification.primaryFile || certification.files?.[0];
-    // Prefer PDF sources (primary file if PDF, or certificateFile.originalUrl if present)
-    let sourceUrl = null;
-    if (primaryFile?.mimeType?.includes('pdf')) {
-      sourceUrl = primaryFile.url;
-    } else if (certification.certificateFile?.originalUrl) {
-      sourceUrl = certification.certificateFile.originalUrl;
-    } else if (primaryFile?.url) {
-      sourceUrl = primaryFile.url;
-    } else if (certification.certificateFile?.previewUrl) {
-      sourceUrl = certification.certificateFile.previewUrl;
-    } else if (certification.certificateFile?.url) {
-      sourceUrl = certification.certificateFile.url;
-    }
+    const file = certification.primaryFile || certification.files?.[0];
+    const sourceUrl = certification.certificateFile?.originalUrl || file?.url ||
+      certification.certificateFile?.previewUrl || certification.certificateFile?.url;
     if (!sourceUrl) {
       return res.status(400).json({
         success: false,
@@ -868,33 +859,36 @@ router.post('/:id/generate-image', [
 
     console.log(`🖼️ Generating 1080p image for certificate ${req.params.id}`);
 
-    // Download or decode certificate file depending on URL type
+    const maximumBytes = 10 * 1024 * 1024;
     let buffer;
-    if (/^data:/i.test(sourceUrl)) {
-      // Data URL (probably a small PNG preview) - decode base64
-      const base64 = sourceUrl.replace(/^data:[^;]+;base64,/, '');
-      buffer = Buffer.from(base64, 'base64');
-    } else if (/^https?:\/\//i.test(sourceUrl)) {
-      const response = await axios.get(sourceUrl, { responseType: 'arraybuffer' });
-      buffer = Buffer.from(response.data);
+    const inlineFile = /^data:(?:application\/pdf|image\/(?:png|jpe?g|webp));base64,([A-Za-z0-9+/=]+)$/i.exec(sourceUrl);
+    if (inlineFile && inlineFile[1].length <= Math.ceil(maximumBytes / 3) * 4) {
+      buffer = Buffer.from(inlineFile[1], 'base64');
     } else {
-      return res.status(400).json({ success: false, message: 'Unsupported certificate file URL format' });
+      const url = URL.canParse(sourceUrl) ? new URL(sourceUrl) : null;
+      const cloud = process.env.CLOUDINARY_CLOUD_NAME;
+      if (!cloud || !url || url.origin !== 'https://res.cloudinary.com' ||
+          url.username || url.password || !url.pathname.startsWith(`/${cloud}/`)) {
+        return res.status(422).json({ success: false, message: 'Upload a certificate file to generate a preview.' });
+      }
+      const response = await axios.get(url.href, {
+        responseType: 'arraybuffer',
+        timeout: 10000,
+        maxRedirects: 0,
+        maxContentLength: maximumBytes
+      });
+      buffer = Buffer.from(response.data);
     }
 
-    // Optimize to 1080p
     let optimizedBuffer;
     try {
-      optimizedBuffer = await sharp(buffer)
-        .resize(1080, 1440, {
-          fit: 'inside',
-          withoutEnlargement: true,
-          background: { r: 255, g: 255, b: 255, alpha: 1 }
-        })
+      const image = buffer.subarray(0, 5).toString() === '%PDF-' ? await PDFService.renderPDFPage(buffer) : buffer;
+      optimizedBuffer = await sharp(image, { limitInputPixels: 25_000_000 })
+        .resize(1080, 1440, { fit: 'inside', withoutEnlargement: true })
         .jpeg({ quality: 90 })
         .toBuffer();
-    } catch (sharpError) {
-      console.warn('Sharp optimization failed, using original:', sharpError.message);
-      optimizedBuffer = buffer;
+    } catch {
+      return res.status(422).json({ success: false, message: 'Upload a readable PDF, JPG, PNG, or WebP certificate.' });
     }
 
     // Upload optimized image to Cloudinary
@@ -904,8 +898,6 @@ router.post('/:id/generate-image', [
         folder: 'portfolio/certifications/generated',
         public_id: `${certification._id}_1080p`,
         format: 'jpg',
-        width: 1080,
-        height: 1440,
         quality: 90
       }, (error, result) => {
         if (error) reject(error);
